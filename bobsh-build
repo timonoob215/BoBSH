@@ -1,0 +1,92 @@
+#!/bin/bash
+# bobsh-build - turn your code in BoBSH's src folder into commands.
+#
+#   NAME.c    -> compiled with gcc            -> the command NAME
+#   NAME.py   -> runs with python3            -> the command NAME
+#   NAME.sh   -> runs with bash               -> the command NAME
+#
+# BoBSH runs this by itself before each prompt when something in src
+# changed, so: save your file, press Enter, and the command is ready.
+# You can also type: bobsh-build        (or bobsh-build --all to redo all)
+#
+# The commands go to ~/.local/share/bobsh/bin, which only BoBSH puts in
+# its PATH (no sudo needed, and your plain bash isn't affected).
+SRC="${BOBSH_SRC:-$HOME/BoBSH/src}"
+BIN="$HOME/.local/share/bobsh/bin"
+LIST="$BIN/.made-from-src"          # which commands we made (to remove old ones)
+STAMP="$BIN/.last-build"
+mkdir -p "$BIN"
+[ -d "$SRC" ] || { echo "bobsh-build: no src folder ($SRC)"; exit 1; }
+
+all=0
+[ "$1" = "--all" ] && all=1
+made=()
+ok=1
+
+for f in "$SRC"/*; do
+  [ -f "$f" ] || continue
+  file=$(basename "$f")
+  name=${file%.*}
+  ext=${file##*.}
+  [ "$file" = "$name" ] && continue           # no ending: not ours (like README)
+  case "$ext" in c|py|sh) ;; *) continue ;; esac
+  out="$BIN/$name"
+  made+=("$name")
+
+  # only when the source is newer than the command (or --all)
+  if [ $all = 0 ] && [ -e "$out" ] && [ ! "$f" -nt "$out" ]; then continue; fi
+
+  case "$ext" in
+    c)
+      # compile to a temporary file first: if there's a mistake, the old
+      # command keeps working and you see gcc's message
+      if gcc -O2 -Wall -o "$out.new" "$f" -lm; then
+        mv "$out.new" "$out"
+        echo -e "\033[1;32m■\033[0m made command \033[1m$name\033[0m from $file"
+      else
+        rm -f "$out.new"
+        echo -e "\033[1;31m✗\033[0m $file has errors (above); \033[1m$name\033[0m not updated"
+        ok=0
+      fi
+      ;;
+    py|sh)
+      # a script runs directly if its first line says which program runs it
+      # (the "shebang"); we add one if you didn't write it
+      first=$(head -c 2 "$f")
+      {
+        if [ "$first" != "#!" ]; then
+          [ "$ext" = py ] && echo "#!/usr/bin/env python3" || echo "#!/bin/bash"
+        fi
+        cat "$f"
+      } > "$out.new"
+      chmod 755 "$out.new"
+      mv "$out.new" "$out"
+      echo -e "\033[1;32m■\033[0m made command \033[1m$name\033[0m from $file"
+      ;;
+  esac
+
+  # tell if the name hides a command your computer already has
+  other=$(PATH="${PATH//$BIN:/}" command -v "$name" 2>/dev/null)
+  if [ -n "$other" ] && [ "$other" != "$out" ]; then
+    echo "  (note: $name also exists as $other; in BoBSH yours wins)"
+  fi
+done
+
+# remove commands whose source file is gone
+if [ -f "$LIST" ]; then
+  while read -r old; do
+    [ -n "$old" ] || continue
+    keep=0
+    for n in "${made[@]}"; do [ "$n" = "$old" ] && keep=1; done
+    if [ $keep = 0 ] && [ -e "$BIN/$old" ]; then
+      rm -f "$BIN/$old"
+      echo -e "\033[1;33m-\033[0m removed command \033[1m$old\033[0m (its file is gone)"
+    fi
+  done < "$LIST"
+fi
+printf '%s\n' "${made[@]}" > "$LIST"
+# remember which source files there were, so BoBSH notices a deleted one
+names=""
+for f in "$SRC"/*.c "$SRC"/*.py "$SRC"/*.sh; do [ -e "$f" ] && names+="${f##*/} "; done
+printf '%s' "$names" > "$STAMP"
+[ $ok = 1 ]

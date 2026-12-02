@@ -1,0 +1,305 @@
+# BoBSH's start file. bobsh starts bash with:  --rcfile THIS-FILE
+# (installed as /usr/local/share/bobsh/bobshrc). It's normal bash: anything
+# bash understands works here. Your own settings go in ~/.bobshrc.
+
+# A login shell (the first one after you log in) reads these first
+if [ -n "$BOBSH_LOGIN" ]; then
+    unset BOBSH_LOGIN
+    [ -f /etc/profile ] && . /etc/profile
+    [ -f "$HOME/.profile" ] && . "$HOME/.profile"
+fi
+
+# Your normal bash settings keep working in BoBSH.
+# (If your ~/.bashrc starts bobsh itself, we skip that here: otherwise you'd
+# get a BoBSH inside this BoBSH.)
+bobsh() { [ -n "$__bobsh_loading" ] && return 0; command bobsh "$@"; }
+__bobsh_loading=1
+[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+unset __bobsh_loading
+
+# BoBOS's commands come first in the PATH, but only inside BoBSH
+# (so "edit" is BoB edit here, and Mint's own edit everywhere else)
+export BOBSH=1
+export BOBSH_BASH="${BASH_VERSION%%(*}"     # bash's version, for "about" (5.2.21)
+export SHELL="${BOBSH_EXE:-/bin/bobsh}"
+# /usr/lib/bobsh/bin = installed with apt, /usr/local/lib/bobsh/bin = with install.sh
+# (if both are there, install.sh's newer build wins: it goes first)
+for __d in /usr/lib/bobsh/bin /usr/local/lib/bobsh/bin; do
+    [ -d "$__d" ] || continue
+    case ":$PATH:" in
+        *:"$__d":*) ;;
+        *) export PATH="$__d:$PATH" ;;
+    esac
+done
+unset __d
+
+# YOUR commands: files in BoBSH's src folder (NAME.c, NAME.py, NAME.sh)
+# become commands in ~/.local/share/bobsh/bin, first in the PATH.
+# install.sh writes where the src folder is into "paths".
+[ -f /usr/local/share/bobsh/paths ] && . /usr/local/share/bobsh/paths   # (the apt package has none: ~/BoBSH/src)
+export BOBSH_SRC="${BOBSH_SRC:-$HOME/BoBSH/src}"
+case ":$PATH:" in
+    *:"$HOME/.local/share/bobsh/bin":*) ;;
+    *) export PATH="$HOME/.local/share/bobsh/bin:$PATH" ;;
+esac
+
+# The prompt, in colors (like minishell):
+#   green  ■ user@computer     blue  the folder (~ = your home)
+#   red    ✗ 1   in front, when the last command failed (its exit code)
+# \[ and \] tell bash "these are colors, they take no space", so the
+# cursor stays in the right place when you edit a long line.
+# Before each prompt bash runs PROMPT_COMMAND: we remember how the last
+# command ended (it must be first: any command changes $?), and rebuild
+# your commands if a file in src is newer than the last build.
+__bobsh_prompt() {
+    __bobsh_code=$?
+    [ -d "$BOBSH_SRC" ] || return
+    local stamp="$HOME/.local/share/bobsh/bin/.last-build" f names=""
+    # the file names now (no extra program needed, so the prompt stays fast)
+    for f in "$BOBSH_SRC"/*.c "$BOBSH_SRC"/*.py "$BOBSH_SRC"/*.sh; do
+        [ -e "$f" ] && names+="${f##*/} "
+    done
+    # rebuild if: never built, a file was added/deleted, or a file is newer
+    if [ ! -e "$stamp" ] || [ "$names" != "$(<"$stamp")" ] ||
+        [ -n "$(find "$BOBSH_SRC" -maxdepth 1 -newer "$stamp" -print -quit 2>/dev/null)" ]; then
+        bobsh-build
+        hash -r                      # forget where commands were: find new ones
+    fi
+}
+# How long did the last command take? bash runs the DEBUG "trap" before
+# every command: the first one after a prompt notes the time (SECONDS =
+# seconds since BoBSH started). The prompt then works out how long it was.
+# The last thing before the prompt clears it again (__bobsh_timer_end).
+# __bobsh_ran: 1 when you really ran something (not just pressed Enter),
+# so the sounds below don't play again for an old error.
+__bobsh_t0=
+__bobsh_ran=
+trap '[ -z "$__bobsh_t0" ] && __bobsh_t0=$SECONDS; [[ $BASH_COMMAND == __bobsh_* ]] || __bobsh_ran=1' DEBUG
+__bobsh_timer_end() { __bobsh_t0=; __bobsh_ran=; }
+__bobsh_took() {
+    local code=$?                       # keep the last command's exit code for __bobsh_prompt
+    __bobsh_took_s=$(( SECONDS - ${__bobsh_t0:-$SECONDS} ))
+    return $code
+}
+# Sounds (made by bobsound, see sound.h): a command failed, doesn't exist,
+# or took 5 seconds or more and is done. Ctrl+C (130) is quiet.
+# Turn them off with:  bobsound off
+__bobsh_sound() {
+    local code=$?
+    if [ "$__bobsh_ran" = 1 ] && command -v bobsound >/dev/null; then
+        case $code in
+            0)       [ "${__bobsh_took_s:-0}" -ge 5 ] && bobsound done 2>/dev/null ;;
+            127)     bobsound huh 2>/dev/null ;;
+            130|148) ;;
+            *)       bobsound error 2>/dev/null ;;
+        esac
+    fi
+    return $code
+}
+# "Did you mean ...?" -> the fixed command waits here for Tab (see below)
+__bobsh_suggest=
+__bobsh_suggest_load() {
+    local code=$? f="${TMPDIR:-/tmp}/bobsh-suggest-$UID-$$"
+    __bobsh_suggest=
+    if [ -f "$f" ]; then __bobsh_suggest=$(<"$f"); rm -f "$f"; fi
+    return $code
+}
+PROMPT_COMMAND="__bobsh_took; __bobsh_sound; __bobsh_suggest_load; __bobsh_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __bobsh_timer_end"
+__bobsh_failed() {
+    [ "${__bobsh_code:-0}" -ne 0 ] && printf '\001\033[1;31m\002\xe2\x9c\x97 %d \001\033[0m\002' "$__bobsh_code"
+    if [ "${__bobsh_took_s:-0}" -ge 5 ]; then            # 5 seconds or more: say how long
+        local t=$__bobsh_took_s
+        if [ "$t" -ge 60 ]; then t="$((t / 60))m$((t % 60))s"; else t="${t}s"; fi
+        printf '\001\033[90m\002took %s \001\033[0m\002' "$t"
+    fi
+}
+PS1='$(__bobsh_failed)\[\033[1;32m\]■ \u@\h\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
+
+# ---------- "Did you mean...?" ----------
+# When you type a command that doesn't exist, bash runs this function.
+# BoB looks for a command with a similar name (at most 2 letters different:
+# the "Levenshtein distance") and suggests it.
+__bobsh_distance() {                     # how many letters to change to turn $1 into $2
+    local a=$1 b=$2 i j cost
+    local -a prev cur
+    for ((j = 0; j <= ${#b}; j++)); do prev[j]=$j; done
+    for ((i = 1; i <= ${#a}; i++)); do
+        cur[0]=$i
+        for ((j = 1; j <= ${#b}; j++)); do
+            [ "${a:i-1:1}" = "${b:j-1:1}" ] && cost=0 || cost=1
+            cur[j]=$(( prev[j] + 1 ))
+            (( cur[j-1] + 1 < cur[j] )) && cur[j]=$(( cur[j-1] + 1 ))
+            (( prev[j-1] + cost < cur[j] )) && cur[j]=$(( prev[j-1] + cost ))
+        done
+        prev=("${cur[@]}")
+    done
+    echo "${prev[${#b}]}"
+}
+command_not_found_handle() {
+    local cmd=$1 best="" bestd=3 c d
+    # BoB's commands, your own commands, and the usual ones people mistype
+    for c in $(ls /usr/lib/bobsh/bin /usr/local/lib/bobsh/bin "$HOME/.local/share/bobsh/bin" 2>/dev/null) \
+             ls cd cat cp mv rm mkdir grep sudo apt nano python3 git clear exit history; do
+        [ "${#c}" -gt $(( ${#cmd} + 2 )) ] && continue        # much longer: can't be it
+        d=$(__bobsh_distance "$cmd" "$c")
+        (( d < bestd )) && { bestd=$d; best=$c; }
+    done
+    printf '\033[1;31m\xe2\x9c\x97\033[0m BoB: there is no command called \033[1m%s\033[0m.\n' "$cmd" >&2
+    if [ -n "$best" ] && { [ "$bestd" -le 1 ] || [ "${#cmd}" -gt 3 ]; }; then
+        printf '  Did you mean \033[1;32m%s\033[0m?  \033[90m(press Tab to write it)\033[0m\n' "$best" >&2
+        # the whole line, fixed (with the rest of what you typed), for Tab. This
+        # function runs apart from your shell, so it leaves it in a small file;
+        # the next prompt picks it up ($$ = your shell's number).
+        local rest=""
+        [ $# -gt 1 ] && printf -v rest ' %q' "${@:2}"
+        printf '%s' "$best$rest" > "${TMPDIR:-/tmp}/bobsh-suggest-$UID-$$" 2>/dev/null
+    elif [ -x /usr/lib/command-not-found ]; then             # Ubuntu/Mint: "you can install it with apt..."
+        /usr/lib/command-not-found -- "$cmd" 2>&1 | sed '/^$/d; s/^/  /' >&2
+    else
+        printf '  Type \033[1;32mbobhelp\033[0m to see BoB'"'"'s commands.\n' >&2
+    fi
+    return 127
+}
+
+# ---------- Tab completion for BoB's commands ----------
+# Press Tab after a command and bash shows what fits:
+__bobsh_drawing_names() {                # draw / view / deldraw: your drawings
+    local dir="$HOME/drawings" f names=""
+    for f in "$dir"/*.txt; do [ -e "$f" ] && f=${f##*/} && names+="${f%.txt} "; done
+    COMPREPLY=($(compgen -W "$names" -- "${COMP_WORDS[COMP_CWORD]}"))
+}
+complete -F __bobsh_drawing_names draw view deldraw
+complete -W "snake catch bricks 2048 mines blocks pong tictac guess chess quest" games
+complete -W "d4 d6 d8 d10 d12 d20 d100 2d6 3d6" roll
+complete -W "setup name forget" ask
+complete -W "all on off $(bobsound --names 2>/dev/null)" bobsound
+complete -W "list next stop $(bobmusic --names 2>/dev/null)" bobmusic
+complete -W "fit show 80x24 100x30 120x40" screensize
+
+# Tab: if the line is empty and BoB just said "Did you mean ...?", Tab writes
+# that command. Otherwise Tab completes as always. (Tab runs two things:
+# first __bobsh_tab, which may fill in the line, then the normal completion.)
+__bobsh_tab() {
+    if [ -z "$READLINE_LINE" ] && [ -n "$__bobsh_suggest" ]; then
+        READLINE_LINE=$__bobsh_suggest
+        READLINE_POINT=${#READLINE_LINE}
+        __bobsh_suggest=
+    fi
+}
+if [[ $- == *i* ]]; then
+    bind -x '"\C-x\C-s": __bobsh_tab' 2>/dev/null
+    bind '"\C-x\C-t": complete' 2>/dev/null
+    bind '"\t": "\C-x\C-s\C-x\C-t"' 2>/dev/null
+fi
+
+# ---------- bobhelp: all of BoB's commands ----------
+bobhelp() {
+    local g='\033[1;32m' d='\033[90m' n='\033[0m'
+    printf "${g}■ BoB's commands${n}  ${d}(plus everything bash can do)${n}\n\n"
+    printf "  ${g}%-9s${n} %s\n" \
+        edit    "an editor like nano, with colours and the mouse" \
+        run     "run a program: C, Python or bash (it reads the file to know which)" \
+        games   "11 games (BoB's Quest: an adventure!), vs BoB or a friend" \
+        draw    "make pixel art (view = see it, deldraw = delete it)" \
+        roll    "roll dice: roll d20, roll 3d6, or just roll" \
+        ask     "talk to BoB (an AI: set it up with 'ask setup')" \
+        askc    "BoB does tasks on your computer, asking before each command" \
+        web     "read web pages as text      browse = bobweb (--carb: carbonyl)" \
+        bobweb  "BoB's own real browser (Chrome) in the terminal, with the mouse" \
+        usage   "see what your computer is doing right now" \
+        sysinfo "a card about this computer" \
+        bobsound "BoB's sound effects: bobsound all, bobsound off / on" \
+        bobmusic "music while you work: bobmusic (on/off), bobmusic list" \
+        m-exit  "leave BoBSH but keep the music playing (exit stops it)" \
+        bobvolume "how loud: sliders for all, game music, bobmusic, effects" \
+        screensize "window size like a new Mint terminal (80x24); fit, 100x30" \
+        about   "about BoBSH                 bob = BoB himself"
+    printf "\n  ${d}Your own commands: put NAME.c / NAME.py / NAME.sh in %s${n}\n" "${BOBSH_SRC/#$HOME/\~}"
+    printf "  ${d}Tab completes names, ↑ brings back old commands, bobsh-update gets the newest BoBSH.${n}\n"
+}
+
+# ---------- m-exit: leave the shell, but keep bobmusic's music playing ----------
+# (plain exit, or closing the window, stops the music)
+m-exit() {
+    command -v bobmusic >/dev/null && bobmusic keep >/dev/null 2>&1
+    exit "$@"
+}
+
+# ---------- bobsh-default: make BoBSH the shell your terminal starts ----------
+# If you start BoBSH from bash (typing bobsh, or a line in ~/.bashrc), BoBSH
+# runs "inside" bash, and closing the terminal asks "a process is running,
+# close it?". When BoBSH is the terminal's own shell, it only asks when
+# something really runs (a game, edit, usage...).
+bobsh-default() {
+    echo "Making BoBSH the shell your terminal starts (it asks for your password)."
+    chsh -s /bin/bobsh || return
+    printf '\033[1;32m\xe2\x96\xa0\033[0m Done! Close this terminal and open a new one.\n'
+    if grep -qn 'bobsh' "$HOME/.bashrc" 2>/dev/null; then
+        echo "Your ~/.bashrc mentions bobsh here (you don't need that any more, you can delete it):"
+        grep -n 'bobsh' "$HOME/.bashrc" | sed 's/^/    line /'
+    fi
+    echo "(Back to bash: chsh -s /bin/bash)"
+}
+
+# ---------- bobsh-update: get the newest BoBSH ----------
+bobsh-update() {
+    if [ -f /etc/apt/sources.list.d/bobsh.list ]; then        # installed with apt
+        # refresh only BoBSH's list, then upgrade just BoBSH
+        sudo apt-get update -o Dir::Etc::sourcelist=sources.list.d/bobsh.list \
+             -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 &&
+        sudo apt-get install --only-upgrade bobsh &&
+        echo "BoBSH is up to date. Open a new terminal (or type: exec bobsh) to use it."
+    elif [ -f "$HOME/BoBSH/install.sh" ]; then                # your own copy
+        (cd "$HOME/BoBSH" && bash ./install.sh)
+    else
+        echo "bobsh-update: I don't know where BoBSH came from."
+    fi
+}
+
+# BoB's start screen (only when we draw on a terminal), and a tip
+if [ -t 1 ] && [ -z "$BOBSH_QUIET" ]; then
+    clear
+    bobsh-bootscreen
+    __bobsh_tips=(
+        "type bobhelp to see all of BoB's commands"
+        "press Tab after 'view ' or 'games ' to see what you can pick"
+        "games: press T in a game to talk to BoB"
+        "BoB's Quest: an adventure with BoB! games quest, or R in the menu"
+        "games: chess, pong, tic tac toe and guess also have a 2-player mode"
+        "edit: Ctrl+T runs the file you're writing"
+        "edit: hold Shift and use the arrows to select text"
+        "put NAME.py in ~/BoBSH/src and NAME becomes a command"
+        "usage: press K to stop a program that's stuck"
+        "roll 3d6 rolls three dice and adds them up"
+        "draw: M turns on mirror mode, great for faces"
+        "a command that takes 5 seconds or more shows 'took' in the prompt"
+        "mistyped a command? BoB suggests the right one"
+        "bobsh-update gets the newest BoBSH"
+        "too noisy? bobsound off   (games: press V)"
+        "bobmusic plays calm ambient music while you work (bobmusic list)"
+        "exit stops bobmusic; m-exit leaves and keeps the music playing"
+        "BoB remembers your chats (ask and games); ask forget = he forgets them"
+        "games: M turns the music off and on"
+        "bobvolume: 4 sliders for how loud everything is (games menu: O)"
+    )
+    printf '\033[90m  Tip: %s\033[0m\n\n' "${__bobsh_tips[RANDOM % ${#__bobsh_tips[@]}]}"
+    unset __bobsh_tips
+    # Started from another shell (bash ... bobsh)? Then closing the terminal
+    # asks "a process is running". bobsh-default fixes that.
+    case "$(ps -o comm= -p "$PPID" 2>/dev/null)" in
+        bash|sh|dash|zsh|fish)
+            printf '\033[33m  BoBSH runs inside %s now, so closing this window asks "close anyway?".\n' \
+                   "$(ps -o comm= -p "$PPID")"
+            printf '  To stop that, make BoBSH your terminal'"'"'s shell: \033[1mbobsh-default\033[0m\n\n' ;;
+    esac
+fi
+
+# BoB says bye when you leave (exit or Ctrl+D)
+[ -t 1 ] && trap 'command -v bobsound >/dev/null && bobsound bye 2>/dev/null' EXIT
+
+# Your own BoBSH settings (aliases, variables...)
+[ -f "$HOME/.bobshrc" ] && . "$HOME/.bobshrc"
+
+# start with a clean exit code (so the first prompt has no red ✗)
+true

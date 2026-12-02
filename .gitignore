@@ -1,0 +1,12 @@
+# Things that are made from the code (not the code itself): they stay on your
+# PC and don't go to GitHub.
+# the built shell (install.sh / make-deb.sh make it)
+/bobsh
+/build/
+/build-deb/
+*.deb
+# the apt page: its own GitHub repository (publish-apt.sh)
+/apt-repo/
+# the mouse cursors: python3 cursor/make-cursor.py makes them
+/cursor/BoB/
+__pycache__/

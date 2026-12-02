@@ -1,0 +1,13 @@
+# ~/.bobshrc - your BoBSH settings. BoBSH runs this every time it starts.
+# It's bash: anything bash can do works here (if, for, functions...).
+
+# Shortcuts
+alias ll='ls -l --color=auto'
+alias la='ls -la --color=auto'
+alias ..='cd ..'
+
+# Your own programs folder (if you make ~/bin)
+[ -d "$HOME/bin" ] && export PATH="$HOME/bin:$PATH"
+
+# Don't show BoB's start screen:
+# export BOBSH_QUIET=1
