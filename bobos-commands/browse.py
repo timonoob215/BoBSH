@@ -273,7 +273,9 @@ def main():
             url = START_FULL + "?q=" + "+".join(args)
         else:
             url = START_FULL
-        os.execv(carbonyl, ["carbonyl", url])
+        # Chrome won't start as root (BoBOS is root) unless its sandbox is off
+        extra = ["--no-sandbox"] if os.geteuid() == 0 else []
+        os.execv(carbonyl, ["carbonyl"] + extra + [url])
     have_firefox = os.path.exists(BROWSH) and os.path.exists(FIREFOX)
     if args[:1] == ["--lite"] or not (have_firefox or os.path.exists(ELINKS)):
         os.execv(lite_path(), ["browse-lite"] + [a for a in args if a != "--lite"])

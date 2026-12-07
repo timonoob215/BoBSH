@@ -105,7 +105,12 @@ int main(void) {
         if (ui_right(k)) set(sel, vol_now[sel] / 10 * 10 + 10);         /* up to the next 10 */
         if (k >= '0' && k <= '9') set(sel, (k - '0') * 10);
         if (k == '+' || k == '=') set(sel, 100);
-        if (k == UK_MOUSE && ui_mouse_down) {           /* a click on a slider: set it there */
+        if (ui_wheel(k)) {                              /* the wheel: louder / quieter */
+            for (int i = 0; i < VOL_COUNT; i++)         /* (the slider under the mouse) */
+                if (ui_mouse_y == ROW0 + i * 3) sel = i;
+            set(sel, vol_now[sel] - ui_wheel(k) * 5);
+        }
+        if (ui_click(k)) {                              /* a click on a slider: set it there */
             for (int i = 0; i < VOL_COUNT; i++) {
                 int row = ROW0 + i * 3, col0 = 3 + 2 + 18;  /* where the blocks start */
                 if (ui_mouse_y != row) continue;

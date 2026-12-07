@@ -82,8 +82,10 @@ static void full_screen(const char *name) {
     int w = s ? N * 2 * s : N, h = s ? N * s : (N + 1) / 2;
     int row = 2 + (rows - 3 - h) / 2, col = 1 + (cols - w) / 2;
     show_at(row, col, s);
-    ui_put(rows, 3, 90, "press any key to go back");
-    ui_key(-1);
+    ui_put(rows, 3, 90, "press any key or click to go back");
+    int k;
+    do k = ui_key(-1);                            /* (letting go of the mouse button isn't a key) */
+    while (k == UK_MOUSE && !ui_click(k));
 }
 
 /* run `draw NAME`, then come back to the gallery */
@@ -96,7 +98,7 @@ static void edit(const char *name) {
         _exit(127);
     }
     if (pid > 0) waitpid(pid, NULL, 0);
-    ui_start(0);
+    ui_start(1);
 }
 
 static void gallery(void) {
@@ -105,7 +107,7 @@ static void gallery(void) {
     int sel = 0, top = 0;
     const char *say = "Here are your drawings! Pick one with the arrows.";
     enum ui_mood mood = UI_HAPPY;
-    ui_start(0);
+    ui_start(1);                                  /* with the mouse */
     while (1) {
         find_drawings();
         int rows, cols;
@@ -155,7 +157,7 @@ static void gallery(void) {
             ui_bob(3, bc, mood);
             ui_bubble(11, bc - 1, cols - bc - 1 < 30 ? cols - bc - 1 : 30, 4, say);
         }
-        ui_put(rows, 3, 90, "\033[32m↑↓\033[90m pick   \033[32mENTER\033[90m big   \033[32mE\033[90m edit   \033[32mD\033[90m delete   \033[32mQ\033[90m quit");
+        ui_put(rows, 3, 90, "\033[32m↑↓\033[90m or click: pick   \033[32mENTER\033[90m or click again: big   \033[32mE\033[90m edit   \033[32mD\033[90m delete   \033[32mQ\033[90m quit");
 
         int k = ui_key(-1);
         if (k < 128) k = tolower(k);
@@ -163,6 +165,15 @@ static void gallery(void) {
         int n_nice = sizeof nice / sizeof nice[0];
         if (ui_up(k) && sel > 0) { sel--; say = nice[rand() % n_nice]; mood = UI_HAPPY; }
         if (ui_down(k) && sel < nnames - 1) { sel++; say = nice[rand() % n_nice]; mood = UI_HAPPY; }
+        if (ui_wheel(k) < 0 && sel > 0) sel--;    /* the mouse wheel */
+        if (ui_wheel(k) > 0 && sel < nnames - 1) sel++;
+        if (ui_click(k) && ui_mouse_x >= 3 && ui_mouse_x <= 26) {   /* a click on a name */
+            int i = top + ui_mouse_y - 3;
+            if (i >= top && i < nnames && i < top + listh) {
+                if (i == sel) k = '\r';              /* clicked the picked one: show it big */
+                else { sel = i; say = nice[rand() % n_nice]; mood = UI_HAPPY; }
+            }
+        }
         if (k == UK_HOME) sel = 0;
         if (k == UK_END) sel = nnames - 1;
         if (k == '\r' || k == '\n' || k == ' ') full_screen(names[sel]);

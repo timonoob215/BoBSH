@@ -5,7 +5,9 @@
 #   bobweb wikipedia.org    open an address
 #   bobweb cute cats        search for "cute cats"
 #
-#   mouse           click links and buttons, wheel = scroll
+#   mouse           click links and buttons, wheel (or 2 fingers on a touchpad) = scroll
+#   copy and paste  drag over words to select them: they're copied when you let go.
+#                   Right click (or a 2-finger tap) or Ctrl+V: paste (in a search box...)
 #   typing          goes into the page (search boxes, forms...)
 #   Ctrl+L          type an address (or words to search) at the top
 #   Alt+Left / Ctrl+B   back        Alt+Right / Ctrl+F   forward
@@ -46,6 +48,7 @@
 # nobody at all.
 import base64
 import fcntl
+import glob
 import json
 import os
 import re
@@ -83,11 +86,13 @@ def sextant(mask):
 
 SEXTANTS = "".join(sextant(m) for m in range(64))
 # the looks (F3): name -> (pixels across, pixels down, shapes, what it's called)
-LOOKS = {"pixels": (0, 0, None, "real pixels (full sharpness)"),
+LOOKS = {"screen": (0, 0, None, "real pixels on BoBOS's screen"),
+         "pixels": (0, 0, None, "real pixels (full sharpness)"),
          "6": (2, 3, SEXTANTS, "6 pixels per character"),
          "4": (2, 2, QUADS, "4 pixels per character"),
          "2": (1, 2, SHAPES2, "2 pixels per character (fastest)")}
 LOOK_FILE = os.path.expanduser("~/.local/share/bobos/bobweb-look")
+MOUSE_PAUSED = "/run/bobos/mouse-paused"        # (see BoBWeb.pause_bobmouse)
 
 
 SEEN = {}                                          # 4 pixels -> answer (pages repeat a lot)
@@ -161,6 +166,264 @@ def png_pixels(data):
     return w, h, rows
 
 
+# ---------- the clipboard (copy and paste) ----------
+# One clipboard for everything: in BoBOS that's tmux's (so the shell's right
+# click pastes what you copied in bobweb, and the other way round). On a Linux
+# desktop: its own clipboard (wl-copy or xclip). Else a file.
+CLIP_FILE = os.path.expanduser("~/.local/share/bobos/clipboard")
+
+
+def clip_set(text):
+    tools = ([["tmux", "load-buffer", "-"]] if os.environ.get("TMUX") else []) + \
+            ([["wl-copy"]] if os.environ.get("WAYLAND_DISPLAY") else []) + \
+            ([["xclip", "-selection", "clipboard"]] if os.environ.get("DISPLAY") else [])
+    for cmd in tools:
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(), timeout=3, stderr=subprocess.DEVNULL)
+                return
+            except (OSError, subprocess.SubprocessError):
+                pass
+    os.makedirs(os.path.dirname(CLIP_FILE), exist_ok=True)
+    with open(CLIP_FILE, "w") as f:
+        f.write(text)
+
+
+def clip_get():
+    tools = ([["tmux", "save-buffer", "-"]] if os.environ.get("TMUX") else []) + \
+            ([["wl-paste", "-n"]] if os.environ.get("WAYLAND_DISPLAY") else []) + \
+            ([["xclip", "-selection", "clipboard", "-o"]] if os.environ.get("DISPLAY") else [])
+    for cmd in tools:
+        if shutil.which(cmd[0]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=3)
+                if r.returncode == 0:
+                    return r.stdout.decode("utf-8", "replace")
+            except (OSError, subprocess.SubprocessError):
+                pass
+    try:
+        return open(CLIP_FILE).read()
+    except OSError:
+        return ""
+
+
+# what's selected on the page (also inside a text box, where the page's own
+# "selection" doesn't see it)
+SELECTED_JS = """(function () {
+  var e = document.activeElement;
+  if (e && (e.tagName == 'INPUT' || e.tagName == 'TEXTAREA') && e.selectionStart != e.selectionEnd)
+    return e.value.substring(e.selectionStart, e.selectionEnd);
+  return String(window.getSelection());
+})()"""
+
+
+# ---------- BoBOS's real screen ----------
+def png_raw(data):
+    """PNG bytes -> (width, height, bytes per pixel, the unzipped lines) for fbdraw.
+    Unzipping is fast in Python (zlib is written in C); fbdraw does the rest."""
+    pos, idat = 8, []
+    w = h = ctype = 0
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", chunk[:13])
+            if depth != 8 or interlace:
+                return None                        # (Chromium never sends these)
+        elif kind == b"IDAT":
+            idat.append(chunk)
+        pos += 12 + length
+    if ctype not in (2, 6):
+        return None
+    return w, h, 4 if ctype == 6 else 3, zlib.decompress(b"".join(idat))
+
+
+class Screen:
+    """BoBOS's screen with no desktop (/dev/fb0, the "framebuffer"): pages are
+    painted on it pixel by pixel by fbdraw (src/fbdraw.c), like a real browser.
+    Only on BoBOS's own screen, not in a terminal window on a desktop."""
+    def __init__(self):
+        self.proc = None
+        self.last = None                           # the last picture, to paint again
+        self.drawn_at = 0.0
+        exe = shutil.which("fbdraw")
+        on_screen = os.environ.get("TERM") == "linux" or os.environ.get("BOBOS_SCREEN")
+        if not exe or not on_screen or not os.access("/dev/fb0", os.W_OK):
+            return
+        try:
+            proc = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            size = proc.stdout.readline().split()   # fbdraw first says the screen's size
+            self.w, self.h = int(size[0]), int(size[1])
+            self.proc = proc
+        except Exception:
+            pass
+
+    def show(self, png=None, x=0, y=0):
+        """paint a new picture at x, y (in pixels); with no picture: the last one again"""
+        if png is not None:
+            raw = png_raw(png)
+            if raw:
+                self.last = (raw, x, y)
+        if not self.proc or not self.last:
+            return
+        (w, h, bpp, data), x, y = self.last
+        try:
+            self.proc.stdin.write(b"f %d %d %d %d %d\n" % (w, h, bpp, x, y) + data)
+            self.proc.stdin.flush()
+        except OSError:                            # fbdraw stopped
+            self.proc = None
+        self.drawn_at = time.time()
+
+    def pointer(self, x, y):
+        """move BoB's green arrow (the mouse pointer) so its tip is at x, y (-1: hide)"""
+        if not self.proc:
+            return
+        try:
+            self.proc.stdin.write(b"p %d %d\n" % (x, y))
+            self.proc.stdin.flush()
+        except OSError:
+            self.proc = None
+
+    def close(self):
+        if self.proc:
+            try:
+                self.proc.stdin.close()
+                self.proc.wait(2)
+            except Exception:
+                self.proc.kill()
+
+
+class Mouse:
+    """The real mice and touchpads, read straight from Linux, for BoBOS's
+    screen (there's no desktop to tell us where the mouse is).
+    Each one has a file /dev/input/eventN. Linux writes small messages
+    ("events") there, each one: time, type, code, value. The ones we use:
+      type 2 (moved):    code 0 = right/left, 1 = down/up, 8 = the wheel
+      type 3 (touchpad): code 0 = where the finger is across, 1 = down
+      type 1 (button):   272 left, 273 right, 274 middle, 330 finger on the pad
+      type 0: "that's all for now": the messages before it belong together
+    A touchpad says WHERE the finger is, so we use how far it moved since the
+    last message. A quick tap (finger down and up, hardly moving) = a click.
+    Two fingers moving = scrolling (like the wheel); a two-finger tap = right click.
+    (codes 325, 333, 334, 335 = 1, 2, 3, 4 fingers on the pad)"""
+    EVENT = struct.Struct("llHHi")
+    BUTTONS = {272: 1, 273: 2, 274: 4}
+    FINGERS = {325: 1, 333: 2, 334: 3, 335: 4}    # touchpad: 1, 2, 3, 4 fingers on it
+
+    def __init__(self, screen_w=1920):
+        self.screen_w = screen_w
+        self.devs = {}                             # fd -> what we know about that device
+        self.buttons = 0
+        self.scanned = 0.0
+        self.scan()
+
+    def scan(self):
+        """open the input files we don't have yet (a mouse plugged in just now)"""
+        self.scanned = time.time()
+        known = {d["path"] for d in self.devs.values()}
+        for path in sorted(glob.glob("/dev/input/event*")):
+            if path in known:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            dev = {"path": path, "range": None, "x": None, "y": None, "last": None,
+                   "touch": False, "start": 0.0, "moved": 0, "dx": 0, "dy": 0, "wheel": 0,
+                   "tools": {}, "fingers": 0, "most": 0, "scroll": 0.0}
+            try:
+                # ask its size, if it's a touchpad (EVIOCGABS: min and max of "across")
+                info = fcntl.ioctl(fd, 0x80184540, bytes(24))
+                lo, hi = struct.unpack("6i", info)[1:3]
+                if hi > lo:
+                    dev["range"] = hi - lo
+            except OSError:
+                pass
+            self.devs[fd] = dev
+
+    def fds(self):
+        if time.time() - self.scanned > 2:         # look for new ones every 2 seconds
+            self.scan()
+        return list(self.devs)
+
+    def read(self, fd):
+        """[(right, up, wheel, buttons), ...] from this device since last time"""
+        dev = self.devs.get(fd)
+        try:
+            data = os.read(fd, self.EVENT.size * 64)
+        except BlockingIOError:
+            return []
+        except OSError:
+            data = b""
+        if not data:                               # unplugged
+            os.close(fd)
+            self.devs.pop(fd, None)
+            return []
+        out = []
+        for i in range(0, len(data) - self.EVENT.size + 1, self.EVENT.size):
+            _, _, kind, code, value = self.EVENT.unpack_from(data, i)
+            if kind == 2:                          # a mouse moved
+                if code == 0:
+                    dev["dx"] += value
+                elif code == 1:
+                    dev["dy"] -= value             # (Linux: + = down; ours: + = up)
+                elif code == 8:
+                    dev["wheel"] -= value          # (Linux: + = up; ours: - = up)
+            elif kind == 3 and dev["range"]:       # where the finger is on the touchpad
+                if code == 0:
+                    dev["x"] = value
+                elif code == 1:
+                    dev["y"] = value
+            elif kind == 1:
+                if code in self.BUTTONS:
+                    bit = self.BUTTONS[code]
+                    self.buttons = self.buttons | bit if value else self.buttons & ~bit
+                    out.append((0, 0, 0, self.buttons))
+                elif code in self.FINGERS and dev["range"]:   # how many fingers are on it
+                    dev["tools"][code] = value
+                    n = max([self.FINGERS[c] for c, on in dev["tools"].items() if on] or [0])
+                    if n != dev["fingers"]:
+                        dev["last"] = None         # (fewer or more fingers: start again from here)
+                    dev["fingers"] = n
+                    dev["most"] = max(dev["most"], n)
+                elif code == 330 and dev["range"]:  # finger on / off the touchpad
+                    if value:
+                        dev.update(touch=True, start=time.time(), moved=0, last=None, most=dev["fingers"])
+                    else:
+                        dev["touch"] = False
+                        dev["last"] = None
+                        if time.time() - dev["start"] < 0.2 and dev["moved"] < 3 and not self.buttons:
+                            # a quick tap: 1 finger = left click, 2 fingers = right click
+                            b = 2 if dev["most"] >= 2 else 1
+                            out += [(0, 0, 0, b), (0, 0, 0, 0)]
+            elif kind == 0 and code == 0:          # all for now: one step
+                if dev["range"] and dev["touch"] and dev["x"] is not None and dev["y"] is not None:
+                    if dev["last"]:
+                        # touchpad units -> about what a mouse would say
+                        k = self.screen_w / dev["range"] * 0.8
+                        mx = (dev["x"] - dev["last"][0]) * k
+                        my = -(dev["y"] - dev["last"][1]) * k
+                        if dev["fingers"] >= 2:
+                            # 2 fingers: scroll, like the wheel (fingers down = down);
+                            # one "wheel step" for every 25 or so
+                            dev["moved"] += abs(mx) + abs(my)
+                            dev["scroll"] += my
+                            while abs(dev["scroll"]) >= 25:
+                                step = 1 if dev["scroll"] < 0 else -1
+                                dev["wheel"] += step
+                                dev["scroll"] += 25 * step
+                        else:
+                            dev["dx"] += mx
+                            dev["dy"] += my
+                    dev["last"] = (dev["x"], dev["y"])
+                if dev["dx"] or dev["dy"] or dev["wheel"]:
+                    dev["moved"] += abs(dev["dx"]) + abs(dev["dy"])
+                    out.append((dev["dx"], dev["dy"], dev["wheel"], self.buttons))
+                    dev["dx"] = dev["dy"] = dev["wheel"] = 0
+        return out
+
+
 # ---------- what can this terminal do? ----------
 def detect_terminal():
     """asks the terminal (it answers like we typed it): can it show pictures?
@@ -196,6 +459,11 @@ class Chrome:
         r_cmd = fcntl.fcntl(r_cmd, fcntl.F_DUPFD_CLOEXEC, 10)   # (keep fds 3 and 4 free)
         w_ev = fcntl.fcntl(w_ev, fcntl.F_DUPFD_CLOEXEC, 10)
 
+        # Chromium's own error messages go to a file, so we can show them
+        # if it doesn't start (see main)
+        self.log_path = os.path.join(tempfile.gettempdir(), "bobweb-chromium.log")
+        log = open(self.log_path, "wb")
+
         def child_fds():
             os.dup2(r_cmd, 3)
             os.dup2(w_ev, 4)
@@ -218,8 +486,9 @@ class Chrome:
             # As root (BoBOS runs everything as root), Chromium refuses to start
             # unless its "sandbox" (a wall around each web page) is turned off
             + (["--no-sandbox"] if os.geteuid() == 0 else []),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
             close_fds=False, preexec_fn=child_fds)
+        log.close()                                # (Chromium has its own copy)
         os.close(r_cmd)
         os.close(w_ev)
         self.buf = b""
@@ -315,22 +584,27 @@ def to_url(text):
 
 # ---------- the browser ----------
 class BoBWeb:
-    def __init__(self, chrome, term=(False, False, None)):
+    def __init__(self, chrome, term=(False, False, None), screen=None):
         self.c = chrome
         self.kitty, self.sixel, self.cell_px = term
         self.img2sixel = shutil.which("img2sixel") if self.sixel and not self.kitty else None
+        self.screen = screen if screen and screen.proc else None
         # the looks this terminal can do, best first
-        self.looks = (["pixels"] if self.kitty or self.img2sixel else []) + ["6", "4", "2"]
-        try:
-            saved = open(LOOK_FILE).read().strip()
-        except OSError:
-            saved = ""
+        self.looks = ((["screen"] if self.screen else []) +
+                      (["pixels"] if self.kitty or self.img2sixel else []) + ["6", "4", "2"])
         default = self.looks[0]
+        self.look_file = LOOK_FILE
         if os.environ.get("TERM") == "linux" or os.environ.get("BOBOS_SCREEN"):
             # a real screen without a desktop (BoBOS on a PC, also inside its
-            # tmux, see src/lib/tmux.conf): its font only has
-            # the simple shapes (▀ ▄ █), and few colours
-            default = "2"
+            # tmux, see src/lib/tmux.conf): best is painting real pixels on it
+            # (Screen above); else its font only has the simple shapes
+            # (▀ ▄ █), and few colours. It remembers its own look (F3).
+            default = "screen" if self.screen else "2"
+            self.look_file = LOOK_FILE + "-screen"
+        try:
+            saved = open(self.look_file).read().strip()
+        except OSError:
+            saved = ""
         self.look = saved if saved in self.looks else default
         self.png = None                            # (real-pixel look) the last picture, as it came
         self.new_png = False
@@ -347,13 +621,38 @@ class BoBWeb:
         self.status = ""
         self.loading = False
         self.ptr = None                            # F2: [col, row] of the keyboard pointer
+        # the real mouse (BoBOS's screen): where its pointer is, in screen pixels
+        self.mouse_xy = [self.screen.w // 2, self.screen.h // 2] if self.screen else [0, 0]
+        self.buttons = 0
+        self.ptr_drawn = None                      # where fbdraw's arrow is now
+        self.own_mouse = False                     # (main: we read the mouse ourselves)
+        self.term_mouse = None                     # [col, row] of the mouse, from the terminal's codes
 
     # -- size --
+    def pause_bobmouse(self):
+        """BoBOS's bobmouse (src/bobmouse.py) waits while we draw our own arrow"""
+        if not self.screen:
+            return
+        try:
+            if self.look == "screen" and self.own_mouse:
+                os.makedirs("/run/bobos", exist_ok=True)
+                open(MOUSE_PAUSED, "w").close()
+            elif os.path.exists(MOUSE_PAUSED):
+                os.remove(MOUSE_PAUSED)
+        except OSError:
+            pass
+
     def resize(self):
+        self.pause_bobmouse()
         size = struct.unpack("hhhh", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
         self.rows, self.cols = max(size[0], 5), max(size[1], 20)
         self.page_rows = self.rows - 2             # the top line = address, the bottom = keys
-        if self.look == "pixels":
+        if self.look == "screen":
+            # the page gets the real size of the screen, in pixels: each
+            # character of the text screen is (screen width / columns) wide
+            self.cw, self.ch = self.screen.w // self.cols, self.screen.h // max(size[0], 1)
+            pic_w, pic_h = w, h = self.cols * self.cw, self.page_rows * self.ch
+        elif self.look == "pixels":
             # the page gets the real size of the screen, in pixels
             if size[2] and size[3]:
                 self.cw, self.ch = size[2] // self.cols, size[3] // size[0]
@@ -390,7 +689,7 @@ class BoBWeb:
         if method == "Page.screencastFrame":
             self.c.send("Page.screencastFrameAck", {"sessionId": p["sessionId"]})
             try:
-                if self.look == "pixels":           # the terminal shows the picture itself
+                if self.look in ("pixels", "screen"):   # shown as it is
                     self.png, self.new_png = base64.b64decode(p["data"]), True
                 else:
                     self.pix = png_pixels(base64.b64decode(p["data"]))
@@ -451,7 +750,21 @@ class BoBWeb:
     def draw_pixels(self):
         """the real-pixel look: the terminal shows Chromium's picture itself"""
         buf = []
-        if self.new_png and self.png:
+        if self.look == "screen":
+            if self.new_png and self.png:
+                self.new_png = False
+                self.screen.show(self.png, 0, self.ch)      # from the 2nd line down
+            elif time.time() - self.screen.drawn_at > 0.5:
+                # paint it again now and then: the text screen sometimes draws
+                # over it (when it clears or redraws itself)
+                self.screen.show()
+            if self.ptr:                            # F2: the keyboard moves the arrow too
+                at = ((self.ptr[0] - 1) * self.cw + self.cw // 2, (self.ptr[1] - 1) * self.ch + self.ch // 2)
+                if at != self.ptr_drawn:
+                    self.ptr_drawn = at
+                    self.mouse_xy = list(at)
+                    self.screen.pointer(*at)
+        elif self.new_png and self.png:
             self.new_png = False
             if self.kitty:
                 # kitty graphics: the PNG as it is, in pieces of 4096 letters. Same id (i=1)
@@ -479,7 +792,7 @@ class BoBWeb:
             buf.append("\033[%d;1H%s" % (self.rows, bottom))
         if self.address is not None:
             buf.append("\033[1;%dH\033[?25h" % min(13 + len(self.address), self.cols))
-        elif self.ptr:                              # the pointer = the terminal's own cursor
+        elif self.ptr and self.look != "screen":    # the pointer = the terminal's own cursor
             buf.append("\033[%d;%dH\033[?25h" % (self.ptr[1], self.ptr[0]))
         else:
             buf.append("\033[?25l")
@@ -487,7 +800,7 @@ class BoBWeb:
         os.write(1, "".join(buf).encode())
 
     def draw(self):
-        if self.look == "pixels":
+        if self.look in ("pixels", "screen"):
             return self.draw_pixels()
         if self.cells is None:
             self.cells = self.picture_cells()
@@ -520,7 +833,8 @@ class BoBWeb:
                 else:                               # a picture piece: shape + 2 colours
                     text, fg, bg = shape, front, back
                     style = "\033[0;38;2;%d;%d;%d;48;2;%d;%d;%dm" % (*fg, *bg)
-                if self.ptr and self.ptr == [cidx + 1, r + 2]:   # the F2 pointer: BoB green
+                if (self.ptr and self.ptr == [cidx + 1, r + 2]) or \
+                   (not self.ptr and self.term_mouse == [cidx + 1, r + 2]):   # the pointer: BoB green
                     style, text = "\033[0;1;30;102m", "+" if text in LOOKS[self.look][2] else text
                 if style != last:
                     out.append(style)
@@ -564,7 +878,7 @@ class BoBWeb:
                     "PgUp/PgDn scroll   F2 or Esc: back to typing")
         else:
             keys = ("\033[90m Ctrl+L address   Alt+← back   Alt+→ forward   "
-                    "F2 pointer   F3 look   Ctrl+Q quit")
+                    "F2 pointer   F3 look   Ctrl+V paste   Ctrl+Q quit")
         return "\033[0;40m\033[2K" + keys + "\033[0m"
 
     # -- doing things --
@@ -589,6 +903,77 @@ class BoBWeb:
         elif kind != "mouseMoved":
             p.update(button=button, clickCount=1)
         self.c.send("Input.dispatchMouseEvent", p)
+        self.words_due = time.time() + 0.3
+
+    def mouse_at_cell(self, col, row):
+        """the mouse (told by the terminal's codes) is over this letter: show the
+        pointer there (on BoBOS's screen: the green arrow; else see draw())"""
+        self.term_mouse = [col, row]
+        if self.look == "screen" and self.screen:
+            at = ((col - 1) * self.cw + self.cw // 2, (row - 1) * self.ch + self.ch // 2)
+            if at != self.ptr_drawn:
+                self.ptr_drawn = at
+                self.screen.pointer(*at)
+
+    def copy_selection(self):
+        """after letting go of the mouse: copy what's selected (if anything)"""
+        def got(result):
+            text = result.get("result", {}).get("value") or ""
+            if text.strip():
+                clip_set(text)
+                short = " ".join(text.split())
+                self.status = "Copied: " + (short[:40] + "..." if len(short) > 40 else short) + \
+                              "   (right click or Ctrl+V: paste)"
+        self.c.send("Runtime.evaluate", {"expression": SELECTED_JS, "returnByValue": True}, got)
+
+    def paste(self):
+        """type the clipboard into the page (where the text cursor is)"""
+        text = clip_get()
+        if text:
+            self.c.send("Input.insertText", {"text": text})
+            self.status = "Pasted"
+            self.words_due = time.time() + 0.3
+
+    def mouse_moved(self, packets):
+        """the real mouse moved / clicked / scrolled (BoBOS's screen)"""
+        if self.look != "screen":
+            return
+        x, y = self.mouse_xy
+        for dx, dy, wheel, buttons in packets:
+            x = min(max(x + dx * 1.5, 0), self.screen.w - 1)
+            y = min(max(y - dy * 1.5, 0), self.screen.h - 1)   # (up = less y)
+            px, py = int(x), int(y) - self.ch               # where on the page
+            on_page = 0 <= py < self.page_rows * self.ch
+            if on_page and (dx or dy):
+                self.c.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py,
+                                                         "button": "left" if buttons & 1 else "none",
+                                                         "buttons": buttons & 1})   # (dragging)
+            if wheel and on_page:
+                self.c.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": px, "y": py,
+                                                         "deltaX": 0, "deltaY": wheel * 120})
+            for bit, name in ((1, "left"), (2, "right"), (4, "middle")):
+                if (buttons ^ self.buttons) & bit:          # this button changed
+                    down = bool(buttons & bit)
+                    if bit == 2:                            # right click: paste
+                        if down:
+                            self.paste()
+                        continue
+                    if on_page and bit == 1 and not down:   # let go: copy what's selected
+                        self.c.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": px, "y": py,
+                                                                 "button": name, "clickCount": 1})
+                        self.copy_selection()
+                        continue
+                    if on_page:
+                        self.c.send("Input.dispatchMouseEvent", {
+                            "type": "mousePressed" if down else "mouseReleased",
+                            "x": px, "y": py, "button": name, "clickCount": 1})
+                    elif down and bit == 1 and py < 0:      # clicked the top line:
+                        self.address = ""                   # type an address
+            self.buttons = buttons
+        self.mouse_xy = [x, y]
+        self.ptr = None                            # (the keyboard pointer gives way)
+        self.ptr_drawn = (int(x), int(y))
+        self.screen.pointer(int(x), int(y))
         self.words_due = time.time() + 0.3
 
     KEYS = {"\r": ("Enter", 13, "\r"), "\x7f": ("Backspace", 8, ""), "\x08": ("Backspace", 8, ""),
@@ -647,18 +1032,28 @@ class BoBWeb:
             if m:                                   # the mouse
                 b, col, row, press = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) == "M"
                 i += m.end()
+                self.mouse_at_cell(col, row)        # show the pointer there
                 if row == 1 and press and b == 0:   # a click on the address bar
                     self.address = ""
+                    continue
+                if b == 2 and press:                # right click: paste
+                    self.paste()
                     continue
                 if not 2 <= row <= self.rows - 1:
                     continue
                 if b in (64, 65):                   # the wheel
                     self.mouse("mouseWheel", col, row, wheel=-120 if b == 64 else 120)
-                elif b in (0, 2) and press:
+                elif b in (32, 35):                 # moving (32: with the left button held = selecting)
+                    x, y = (col - 1) * self.cw + self.cw // 2, (row - 2) * self.ch + self.ch // 2
+                    self.c.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y,
+                                                             "button": "left" if b == 32 else "none",
+                                                             "buttons": 1 if b == 32 else 0})
+                elif b == 0 and press:
                     self.mouse("mouseMoved", col, row)
-                    self.mouse("mousePressed", col, row, "left" if b == 0 else "right")
-                elif b in (0, 2):
-                    self.mouse("mouseReleased", col, row, "left" if b == 0 else "right")
+                    self.mouse("mousePressed", col, row, "left")
+                elif b == 0:
+                    self.mouse("mouseReleased", col, row, "left")
+                    self.copy_selection()           # let go: copy what's selected
                 continue
             m = re.match(r"\x1b\[\d*(;\d+)?[A-Za-z~]|\x1bO[A-Z]|\x1b.?", text[i:])
             k = m.group(0) if text[i] == "\x1b" else text[i]
@@ -672,7 +1067,7 @@ class BoBWeb:
                 self.look = self.looks[(self.looks.index(self.look) + 1) % len(self.looks)]
                 self.status = "Look: " + LOOKS[self.look][3]
                 try:                                # remember it for next time
-                    with open(LOOK_FILE, "w") as f:
+                    with open(self.look_file, "w") as f:
                         f.write(self.look + "\n")
                 except OSError:
                     pass
@@ -688,11 +1083,15 @@ class BoBWeb:
                     self.address = None
                 elif k in ("\x7f", "\x08"):
                     self.address = self.address[:-1]
+                elif k == "\x16":                   # Ctrl+V: paste (the first line)
+                    self.address += (clip_get().strip().splitlines() or [""])[0]
                 elif k.isprintable() and len(k) == 1:
                     self.address += k
                 continue
             if k == "\x0c":                         # Ctrl+L
                 self.address = ""
+            elif k == "\x16":                       # Ctrl+V: paste
+                self.paste()
             elif k == "\x12":                       # Ctrl+R
                 self.c.send("Page.reload")
             elif k in ("\x1b[1;3D", "\x02"):        # Alt+Left, Ctrl+B
@@ -730,10 +1129,12 @@ def main():
     args = [a for a in args if a != "--private"]
     url = to_url(" ".join(args)) if args else START
     chrome = Chrome(exe, private)
+    screen = Screen()                              # (BoBOS's real screen, if we're on it)
+    mouse = Mouse(screen.w) if screen.proc else None   # (and its mice and touchpads)
     old = termios.tcgetattr(0)
     try:
         tty.setraw(0)
-        os.write(1, b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J")   # own screen, mouse on
+        os.write(1, b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[2J")   # own screen, mouse on (1003: also just moving)
         term = detect_terminal()
         # open a tab and take control of it
         done = []
@@ -746,7 +1147,8 @@ def main():
                     lambda r: att.append(r["sessionId"]), tab=False)
         chrome.wait_for(att)
         chrome.session = att[0]
-        web = BoBWeb(chrome, term)
+        web = BoBWeb(chrome, term, screen)
+        web.own_mouse = bool(mouse and mouse.devs)  # (else bobmouse's codes move the pointer)
         # Headless Chromium tells websites "HeadlessChrome", and gives them an empty list of
         # "brands" (normal Chrome says e.g. Chromium 131). Some sites (like Google's login)
         # then refuse it. So it introduces itself like a normal Chromium.
@@ -777,7 +1179,8 @@ def main():
         last_draw = 0.0
         while True:
             try:
-                ready = select.select([0, chrome.r_ev], [], [], 0.05)[0]
+                ready = select.select([0, chrome.r_ev] + (mouse.fds() if mouse else []),
+                                      [], [], 0.05)[0]
             except InterruptedError:
                 ready = []
             if resized:
@@ -786,6 +1189,9 @@ def main():
             if chrome.r_ev in ready:
                 for m in chrome.read():
                     web.on_message(m)
+            for fd in ready:
+                if mouse and fd in mouse.devs:
+                    web.mouse_moved(mouse.read(fd))
             if 0 in ready:
                 if not web.typed(os.read(0, 4096)):
                     break
@@ -796,12 +1202,31 @@ def main():
                 last_draw = time.time()
     except EOFError:
         pass
+    except RuntimeError as e:
+        failed = str(e)
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old)
         if "web" in locals():
             web.clear_pictures()
-        os.write(1, b"\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l")
+        # (\x1b[2J: clear, so the text screen also paints over fbdraw's pixels)
+        os.write(1, b"\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l")
+        screen.close()
+        if screen.proc and os.path.exists(MOUSE_PAUSED):
+            try:
+                os.remove(MOUSE_PAUSED)              # bobmouse can go on
+            except OSError:
+                pass
         chrome.close()
+    if "failed" in locals():
+        # tell what went wrong, with Chromium's last words
+        print("bobweb: " + failed + ". Chromium said:")
+        try:
+            lines = open(chrome.log_path, errors="replace").read().splitlines()
+        except OSError:
+            lines = []
+        print("\n".join("  " + l for l in lines[-12:]) or "  (nothing)")
+        print("(all of it is in " + chrome.log_path + ")")
+        return 1
     return 0
 
 

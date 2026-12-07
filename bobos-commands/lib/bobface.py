@@ -173,15 +173,84 @@ def ask_line(prompt, default=""):
 
 
 def menu(title, options):
-    """Show numbered options, return the chosen key ('q' = quit)."""
+    """Show numbered options, return the chosen key ('q' = quit).
+    Type the key and Enter, or click an option with the mouse."""
     print()
     print(B + title + N)
     for key, label in options:
         print("  " + G + key.rjust(2) + N + "  " + label)
+    prompt = B + "Choose: " + N
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            return choose_with_mouse(prompt, [key for key, _ in options])
+        except OSError:
+            pass
     try:
-        return input(B + "Choose: " + N).strip().lower()
+        return input(prompt).strip().lower()
     except EOFError:
         return "q"
+
+
+def choose_with_mouse(prompt, keys):
+    """menu()'s "Choose:" line, where a click on an option chooses it too.
+    The options are the lines just above this one. We ask the terminal which
+    line the cursor is on (ESC [ 6n, it answers ESC [ row ; col R), so we know
+    which line each option is on. Typing works as usual (Backspace, Enter)."""
+    import termios
+    import tty
+    old = termios.tcgetattr(0)
+    typed = ""
+    try:
+        tty.setraw(0)
+        os.write(1, b"\033[6n")                    # where's the cursor?
+        reply = b""
+        while not reply.endswith(b"R") and len(reply) < 32:
+            if not select_read(0.5):
+                raise OSError("no answer")
+            reply += os.read(0, 1)
+        row = int(re.search(rb"\[(\d+);", reply).group(1))
+        first = row - len(keys)                     # the line of the first option
+        os.write(1, (prompt + "\033[?1000h\033[?1006h").encode())   # mouse on
+        while True:
+            c = os.read(0, 1)
+            if c in (b"\r", b"\n"):
+                break
+            if c == b"\x03":                         # Ctrl+C
+                raise KeyboardInterrupt
+            if c == b"\x04":                         # Ctrl+D
+                typed = "q"
+                break
+            if c in (b"\x7f", b"\x08"):
+                if typed:
+                    typed = typed[:-1]
+                    os.write(1, b"\b \b")
+                continue
+            if c == b"\x1b":                         # the mouse (or a key like an arrow)
+                seq = b""
+                while select_read(0.05) and len(seq) < 24:
+                    seq += os.read(0, 1)
+                    if len(seq) >= 2 and 0x40 <= seq[-1] <= 0x7e:   # the last letter of it
+                        break
+                m = re.match(rb"\[<(\d+);(\d+);(\d+)M", seq)
+                if m and m.group(1) == b"0" and first <= int(m.group(3)) < row:
+                    typed = keys[int(m.group(3)) - first]     # clicked an option
+                    os.write(1, typed.encode())
+                    break
+                continue
+            ch = c.decode("latin-1")
+            if ch.isprintable():
+                typed += ch
+                os.write(1, c)
+    finally:
+        os.write(1, b"\033[?1000l\033[?1006l\r\n")
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+    return typed.strip().lower()
+
+
+def select_read(seconds):
+    """is there something to read from the keyboard within this many seconds?"""
+    import select
+    return bool(select.select([0], [], [], seconds)[0])
 
 
 # ---- the internet ----

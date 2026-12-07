@@ -14,7 +14,7 @@ BOBOS="${1:-$HOME/BoBOS}"
 [ -d "$BOBOS/src" ] || { echo "No BoBOS found in $BOBOS"; exit 1; }
 mkdir -p bobos-commands/lib
 for f in "$BOBOS"/src/*.c; do
-  case "$(basename "$f" .c)" in myshell|setfont|scrollkeys) continue ;; esac   # BoBOS-only
+  case "$(basename "$f" .c)" in myshell|setfont|scrollkeys|fbdraw) continue ;; esac   # BoBOS-only
   cp "$f" bobos-commands/
 done
 cp "$BOBOS"/src/*.h bobos-commands/

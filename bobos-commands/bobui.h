@@ -106,6 +106,17 @@ UI_UNUSED static int ui_key(int ms) {
     return 0;
 }
 
+/* After UK_MOUSE: was it the wheel? -1 = rolled up, 1 = down, 0 = not the wheel */
+UI_UNUSED static int ui_wheel(int k) {
+    if (k != UK_MOUSE || !(ui_mouse_b & 64)) return 0;
+    return (ui_mouse_b & 1) ? 1 : -1;
+}
+
+/* After UK_MOUSE: a left click (pressed now; not the wheel, not dragging)? */
+UI_UNUSED static int ui_click(int k) {
+    return k == UK_MOUSE && ui_mouse_down && (ui_mouse_b & (64 | 32 | 3)) == 0;
+}
+
 /* W/A/S/D or the arrows */
 UI_UNUSED static int ui_up(int k)    { return k == 'w' || k == 'W' || k == UK_UP; }
 UI_UNUSED static int ui_down(int k)  { return k == 's' || k == 'S' || k == UK_DOWN; }

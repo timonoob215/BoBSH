@@ -293,6 +293,7 @@ static void term_end(void) {
     if (!term_raw) return;
     vt_on = 0;
     tcsetattr(STDIN_FILENO, TCSANOW, &term_old);
+    raw_write("\033[?1000l\033[?1006l", 16);      /* mouse off again */
     raw_write("\033[0m\033[?25h\033[2J\033[H", 17);
     term_raw = 0;
 }
@@ -307,6 +308,7 @@ static void term_start(void) {
     tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     term_raw = 1;
     raw_write("\033[2J\033[?25l", 10);            /* clear, hide the cursor */
+    raw_write("\033[?1000h\033[?1006h", 16);      /* the mouse: clicks and the wheel (see wait_key) */
     vt_on = 1;                                      /* from now on: through the virtual screen */
     music_bg_hold(1);                               /* pause bobmusic's music: the games have their own */
     last_s = 0;
@@ -324,6 +326,8 @@ static long now_ms(void) {
 #define KDOWN  1002
 #define KRIGHT 1003
 #define KLEFT  1004
+#define KCLICK 1005        /* a mouse click: where is in click_row, click_col (1-24, 1-80) */
+static int click_row, click_col;
 
 /* Most games don't care: W or arrow up both mean "up" */
 static int is_up(int k)    { return k == 'w' || k == KUP; }
@@ -376,6 +380,25 @@ static int wait_key(int ms) {
     unsigned char s[2];
     if (poll(&p, 1, 30) <= 0 || read(STDIN_FILENO, &s[0], 1) != 1) return 27;
     if (poll(&p, 1, 30) <= 0 || read(STDIN_FILENO, &s[1], 1) != 1) return 27;
+    if (s[0] == '[' && s[1] == '<') {               /* the mouse: ESC [ < button ; col ; row M */
+        char m[24];
+        int n = 0;
+        while (n < 23 && poll(&p, 1, 30) > 0 && read(STDIN_FILENO, &m[n], 1) == 1) {
+            n++;
+            if (m[n - 1] == 'M' || m[n - 1] == 'm') break;
+        }
+        m[n] = '\0';
+        int b, x, y;
+        if (keep_case || sscanf(m, "%d;%d;%d", &b, &x, &y) != 3 || m[n - 1] != 'M') return 0;
+        if (b & 64) return (b & 1) ? KDOWN : KUP;     /* the wheel = the arrows */
+        if (b != 0) return 0;                       /* (only the left button clicks) */
+        /* the screen may show the games centred and double size (present()):
+           turn the screen's column and row back into the game's 80x24 ones */
+        int sc = last_s ? last_s : 1;
+        click_col = (x - 1 - (last_ox > 0 ? last_ox : 0)) / sc + 1;
+        click_row = (y - 1 - (last_oy > 0 ? last_oy : 0)) / sc + 1;
+        return KCLICK;
+    }
     if (s[0] == '[' || s[0] == 'O') {
         if (s[1] == 'A') return KUP;
         if (s[1] == 'B') return KDOWN;
@@ -1451,6 +1474,11 @@ static int choose_mode(const char *name, int color, const char *two_keys) {
         panel_stat(0, "MODE", 93, label[sel]);
         center(23, 1, 80, 90, "W/S or arrows  choose      ENTER  play      Q  back");
         int k = wait_key(100000);
+        if (k == KCLICK && click_row >= 11 && click_row <= 17 && (click_row - 11) % 2 == 0 &&
+            click_col >= 10 && click_col <= 40) {     /* a click on a way to play: pick it */
+            sel = (click_row - 11) / 2;
+            k = '\r';
+        }
         if (is_quit(k) || k == 27) { snd("back"); return -1; }
         if (is_up(k) && sel > 0) { sel--; snd("move"); }
         if (is_down(k) && sel < 3) { sel++; snd("move"); }
@@ -4934,7 +4962,7 @@ static void menu(void) {
         music_start("menu");                     /* (keeps playing if it already is) */
         clear_screen();
         big_text(2, 3, "GAMES", 2, GRASS);
-        put(7, 3, 90, "BoB's games  ·  pick one and press ENTER");
+        put(7, 3, 90, "BoB's games  ·  pick one and press ENTER (or click it)");
         for (int i = 0; i < NGAMES; i++) {
             int found = 0;
             long b = games[i].best_key ? best_get(games[i].best_key, &found) : 0;
@@ -4958,6 +4986,10 @@ static void menu(void) {
         center(23, 1, 80, 90, "Best scores are kept in ~/.local/share/bobos/games-best");
 
         int k = wait_key(100000);
+        if (k == KCLICK && click_row >= 9 && click_row < 9 + NGAMES && click_col <= 48) {
+            if (click_row - 9 == sel) k = '\r';         /* a click on the picked game: play it */
+            else { sel = click_row - 9; snd("move"); }
+        }
         if (is_quit(k) || k == 27) { snd("bye"); return; }
         if (is_up(k)) { sel = (sel + NGAMES - 1) % NGAMES; snd("move"); }
         if (is_down(k)) { sel = (sel + 1) % NGAMES; snd("move"); }
